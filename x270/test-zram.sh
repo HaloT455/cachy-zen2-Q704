@@ -8,6 +8,8 @@ ver="$(make -s -C "$kernel" LLVM=1 kernelrelease)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/root"/{bin,dev,proc,sys,modules}
+sudo mknod -m 600 "$tmp/root/dev/console" c 5 1
+sudo mknod -m 666 "$tmp/root/dev/null" c 1 3
 cp /usr/bin/busybox "$tmp/root/bin/busybox"
 ln -s busybox "$tmp/root/bin/sh"
 
