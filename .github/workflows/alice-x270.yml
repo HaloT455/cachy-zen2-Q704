@@ -1,6 +1,12 @@
 name: ALice X270 LZ4KD experimental
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/alice-x270.yml"
+      - "x270/**"
   push:
     branches: [alice-x270-lz4kd]
     paths: ['x270/base.config', 'x270/port.py', 'x270/test-zram.sh', '.github/workflows/alice-x270.yml']
@@ -8,6 +14,7 @@ permissions:
   contents: read
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.head_ref == 'alice-x270-lz4kd'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
