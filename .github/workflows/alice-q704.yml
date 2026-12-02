@@ -7,6 +7,12 @@ on:
         description: "CachyOS/linux tag or branch"
         required: false
         default: "cachyos-7.2.8-1"
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/alice-q704.yml"
+      - "q704-lz4kd/**"
   push:
     branches:
       - alice-q704-lz4kd
@@ -27,6 +33,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'pull_request' || github.head_ref == 'alice-q704-lz4kd'
     name: Build Q704 Haswell kernel
     runs-on: ubuntu-24.04
 
