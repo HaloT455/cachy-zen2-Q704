@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [alice-x270-lz4kd]
-    paths: ['x270/base.config', 'x270/port.py', '.github/workflows/alice-x270.yml']
+    paths: ['x270/base.config', 'x270/port.py', 'x270/test-zram.sh', '.github/workflows/alice-x270.yml']
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo apt-get install -y bc bison build-essential cpio flex fakeroot libelf-dev libssl-dev libdw-dev dwarves gettext git kmod libncurses-dev openssl pahole perl python3 rsync tar xz-utils zstd curl dpkg-dev debhelper libclang-dev
+          sudo apt-get install -y bc bison build-essential cpio flex fakeroot libelf-dev libssl-dev libdw-dev dwarves gettext git kmod libncurses-dev openssl pahole perl python3 rsync tar xz-utils zstd curl dpkg-dev debhelper libclang-dev busybox-static qemu-system-x86
           df -h /
       - name: LLVM 23.1.2
         run: |
@@ -54,6 +54,11 @@ jobs:
           scripts/config --enable DEBUG_INFO_NONE
           scripts/config --disable DEBUG_INFO_DWARF5
           scripts/config --disable DEBUG_INFO_BTF
+          scripts/config --enable BLK_DEV_INITRD
+          scripts/config --enable RD_GZIP
+          scripts/config --enable DEVTMPFS
+          scripts/config --enable SERIAL_8250
+          scripts/config --enable SERIAL_8250_CONSOLE
           make LLVM=1 olddefconfig
           for k in ZRAM_BACKEND_LZ4KD ZRAM_DEF_COMP_LZ4KD LTO_CLANG_THIN PREEMPT_DYNAMIC LRU_GEN RUST; do
             grep -qx "CONFIG_${k}=y" .config
@@ -66,6 +71,28 @@ jobs:
         working-directory: kernel
         run: |
           make -j"$(nproc)" LLVM=1 KCFLAGS='-Wno-default-const-init-var-unsafe' bindeb-pkg
+      - name: QEMU ZRAM integrity gate
+        run: |
+          mkdir -p "$RUNNER_TEMP/x270-test-modules"
+          shopt -s nullglob
+          images=(linux-image-*.deb)
+          test "${#images[@]}" -gt 0
+          for image in "${images[@]}"; do
+            case "$image" in *-dbg_*) continue ;; esac
+            dpkg-deb -x "$image" "$RUNNER_TEMP/x270-test-modules"
+          done
+          root="$RUNNER_TEMP/x270-test-modules"
+          if [ ! -d "$root/lib/modules" ] && [ -d "$root/usr/lib/modules" ]; then
+            root="$root/usr"
+          fi
+          bash x270/test-zram.sh kernel "$root" max
+      - name: Upload QEMU log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALice-X270-ZRAM-test-log
+          path: alice-zram-test.log
+          if-no-files-found: ignore
       - name: Upload experimental packages and source changes
         uses: actions/upload-artifact@v4
         with:
