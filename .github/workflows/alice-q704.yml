@@ -64,7 +64,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             bc bison build-essential cpio flex fakeroot \
             libelf-dev libssl-dev libdw-dev dwarves gettext git kmod \
-            libncurses-dev openssl pahole perl python3 rsync tar xz-utils zstd curl
+            libncurses-dev openssl pahole perl python3 rsync tar xz-utils zstd curl busybox-static qemu-system-x86
 
       - name: Install LLVM
         run: |
@@ -221,6 +221,11 @@ jobs:
           scripts/config --disable ZRAM_DEF_COMP_842
           scripts/config --enable ZRAM_DEF_COMP_LZ4KD
           scripts/config --disable ZSWAP_DEFAULT_ON
+          scripts/config --enable BLK_DEV_INITRD
+          scripts/config --enable RD_GZIP
+          scripts/config --enable DEVTMPFS
+          scripts/config --enable SERIAL_8250
+          scripts/config --enable SERIAL_8250_CONSOLE
           make LLVM=1 olddefconfig
           grep -qx 'CONFIG_ZRAM=m' .config
           grep -qx 'CONFIG_ZRAM_BACKEND_LZ4KD=y' .config
@@ -282,6 +287,17 @@ jobs:
           tar --zstd -cf kernel-root.tar.zst -C pkgroot .
           ls -lh kernel-root.tar.zst
           du -sh pkgroot
+
+      - name: QEMU ZRAM integrity gate
+        run: bash q704-lz4kd/test-zram.sh kernel kernel/pkgroot/usr max
+
+      - name: Upload QEMU log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ALice-Q704-ZRAM-test-log
+          path: alice-zram-test.log
+          if-no-files-found: ignore
 
       - name: Prepare Q704 headers
         working-directory: kernel
