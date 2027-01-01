@@ -1,0 +1,58 @@
+--- a/crypto/lzokd_rle_encode.c
++++ b/crypto/lzokd_rle_encode.c
+@@ -75,9 +75,20 @@
+ 		       unsigned int run)
+ {
+ 	unsigned int m = run - ALICE_LZOKD_MIN_MATCH;
+-	unsigned int need = 3 + literals + ext_size(literals) + ext_size(m);
++	unsigned int need;
+ 	unsigned int tag;
+ 
++	if (likely((literals | m) < FIELD_MAX)) {
++		if (3 + literals > (size_t)(end - op))
++			return NULL;
++		tag = offset | (m << 12) | (literals << 18);
++		op[0] = tag;
++		op[1] = tag >> 8;
++		op[2] = tag >> 16;
++		emit_literals(op + 3, start, literals);
++		return op + 3 + literals;
++	}
++	need = 3 + literals + ext_size(literals) + ext_size(m);
+ 	if (need > (size_t)(end - op))
+ 		return NULL;
+ 	tag = offset | ((m < FIELD_MAX ? m : FIELD_MAX) << 12) |
+--- a/crypto/lzokd_rle_decode.c
++++ b/crypto/lzokd_rle_decode.c
+@@ -132,6 +132,31 @@
+ 		offset = tag & 4095;
+ 		match = (tag >> 12) & FIELD_MAX;
+ 		literal = tag >> 18;
++		/* A normal short dictionary token requires no extension byte.
++		 * Both fixed-width stores remain within the verified page.
++		 * Offset >= 8 ensures each 8-byte source is already produced.
++		 */
++		if (likely(literal <= 8 && match <= 12 && offset >= 8 &&
++			   offset != ALICE_LZOKD_ZERO &&
++			   (size_t)(end - ip) >= 8 &&
++			   (size_t)(out_end - op) >= literal + 16 &&
++			   offset <= (size_t)(op - dst) + literal)) {
++			if (literal)
++				m_copy(op, ip, 8);
++			ip += literal;
++			op += literal;
++			m_copy(op, op - offset, 8);
++			if (match > 4)
++				m_copy(op + 8, op + 8 - offset, 8);
++			op += match + ALICE_LZOKD_MIN_MATCH;
++			if (op == out_end) {
++				if (ip != end)
++					return -EINVAL;
++				*out_len = ALICE_LZOKD_PAGE;
++				return 0;
++			}
++			continue;
++		}
+ 		ip = get_ext(ip, end, &literal);
+ 		if (!ip || literal > (size_t)(end - ip) ||
+ 		    literal > (size_t)(out_end - op))

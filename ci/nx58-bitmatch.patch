@@ -1,0 +1,38 @@
+--- a/crypto/lzokd_rle_encode.c
++++ b/crypto/lzokd_rle_encode.c
+@@ -94,6 +94,26 @@
+ static inline const u8 *match_end(const u8 *q, const u8 *r,
+ 				  const u8 *end)
+ {
++	/* Four words per iteration for long dictionary matches. The XOR
++	 * reductions only skip a group when every byte is equal. */
++	while ((size_t)(end - r) >= 32) {
++		uint64_t a = read8_at(q) ^ read8_at(r);
++		uint64_t b, c, d;
++
++		if (a)
++			return r + (__builtin_ctzll(a) >> 3);
++		b = read8_at(q + 8) ^ read8_at(r + 8);
++		if (b)
++			return r + 8 + (__builtin_ctzll(b) >> 3);
++		c = read8_at(q + 16) ^ read8_at(r + 16);
++		if (c)
++			return r + 16 + (__builtin_ctzll(c) >> 3);
++		d = read8_at(q + 24) ^ read8_at(r + 24);
++		if (d)
++			return r + 24 + (__builtin_ctzll(d) >> 3);
++		q += 32;
++		r += 32;
++	}
+ 	while ((size_t)(end - r) >= 8) {
+ 		uint64_t x = read8_at(q) ^ read8_at(r);
+ 
+@@ -144,7 +164,7 @@
+ 	const u8 *q = base + ht[h];
+ 
+ 	ht[h] = r - base;
+-	if (unlikely(!word)) {
++	if (unlikely((uint32_t)word == 0) && !word) {
+ 		const u8 *z = zero_end(r + 8, end);
+ 
+ 		*offset = ALICE_LZOKD_ZERO;

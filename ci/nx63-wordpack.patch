@@ -1,0 +1,1099 @@
+diff --git a/crypto/Makefile b/crypto/Makefile
+index c89d338..cedf566 100644
+--- a/crypto/Makefile
++++ b/crypto/Makefile
+@@ -133,7 +133,15 @@ obj-$(CONFIG_CRYPTO_LZ4) += lz4.o
+ obj-$(CONFIG_CRYPTO_LZ4HC) += lz4hc.o
+ obj-$(CONFIG_CRYPTO_LZ4KD) += lz4kd.o
+ obj-$(CONFIG_CRYPTO_LZOKD_RLE) += lzokd-rle.o
+-lzokd-rle-y := lzokd_rle.o lzokd_rle_encode.o lzokd_rle_decode.o
++lzokd-rle-y := lzokd_rle.o lzokd_rle_encode.o lzokd_rle_decode.o \
++               lzokd_rle_adaptive.o lzokd_rle_compact.o \
++               lzokd_rle_wordpack.o lzokd_rle_nx63.o
++# The new scalar-only page codec uses C99 local declarations. Scope to these
++# translation units; do not change the kernel's global C dialect or flags.
++CFLAGS_lzokd_rle_adaptive.o += -std=gnu99 -Wno-declaration-after-statement -Werror=frame-larger-than=1024
++CFLAGS_lzokd_rle_compact.o += -std=gnu99 -Wno-declaration-after-statement -Werror=frame-larger-than=1024
++CFLAGS_lzokd_rle_wordpack.o += -std=gnu99 -Wno-declaration-after-statement -Werror=frame-larger-than=1024
++CFLAGS_lzokd_rle_nx63.o += -std=gnu99 -Wno-declaration-after-statement -Werror=frame-larger-than=1024
+ obj-$(CONFIG_CRYPTO_842) += 842.o
+ obj-$(CONFIG_CRYPTO_USER_API) += af_alg.o
+ obj-$(CONFIG_CRYPTO_USER_API_HASH) += algif_hash.o
+diff --git a/crypto/lzokd_rle.c b/crypto/lzokd_rle.c
+index 615a722..14d4319 100644
+--- a/crypto/lzokd_rle.c
++++ b/crypto/lzokd_rle.c
+@@ -5,6 +5,7 @@
+ #include <linux/module.h>
+ #include <linux/mm.h>
+ #include <linux/vmalloc.h>
++#include <linux/printk.h>
+ #include "lzokd_rle.h"
+ 
+ static int lzokd_init(struct crypto_tfm *tfm)
+@@ -36,7 +37,9 @@ static int lzokd_compress(struct crypto_tfm *tfm, const u8 *src,
+ static int lzokd_decompress(struct crypto_tfm *tfm, const u8 *src,
+ 			    unsigned int slen, u8 *dst, unsigned int *dlen)
+ {
+-	return alice_lzokd_decode(src, slen, dst, dlen);
++	void **work = crypto_tfm_ctx(tfm);
++
++	return alice_lzokd_decode(*work, src, slen, dst, dlen);
+ }
+ 
+ static struct crypto_alg lzokd_alg = {
+@@ -55,7 +58,11 @@ static struct crypto_alg lzokd_alg = {
+ 
+ static int __init lzokd_mod_init(void)
+ {
+-	return crypto_register_alg(&lzokd_alg);
++	int ret = crypto_register_alg(&lzokd_alg);
++
++	if (!ret)
++		pr_info("ALICE NX63 WordPack: 4K pages, 28672 bytes per stream\n");
++	return ret;
+ }
+ 
+ static void __exit lzokd_mod_fini(void)
+@@ -65,5 +72,5 @@ static void __exit lzokd_mod_fini(void)
+ module_init(lzokd_mod_init);
+ module_exit(lzokd_mod_fini);
+ MODULE_LICENSE("GPL");
+-MODULE_DESCRIPTION("ALICE fused LZ/RLE RAM page compressor v2");
++MODULE_DESCRIPTION("ALICE fused LZ/RLE RAM page compressor NX63 WordPack");
+ MODULE_ALIAS_CRYPTO("lzokd-rle");
+diff --git a/crypto/lzokd_rle.h b/crypto/lzokd_rle.h
+index c2a14bb..61aa869 100644
+--- a/crypto/lzokd_rle.h
++++ b/crypto/lzokd_rle.h
+@@ -9,7 +9,11 @@
+ typedef uint8_t u8;
+ #endif
+ #define ALICE_LZOKD_PAGE 4096U
+-#define ALICE_LZOKD_WORKSPACE 8192U
++#define ALICE_LZOKD_WORKSPACE 8192U /* legacy hash / word tags */
++#define ALICE_LZOKD_PACK_SCRATCH 8192U
++#define ALICE_LZOKD_CANDIDATE_SCRATCH 16384U
++#define ALICE_LZOKD_DECODE_SCRATCH 24576U
++#define ALICE_LZOKD_NX63_WORKSPACE 28672U
+ #define ALICE_LZOKD_HEADER 0xa2U
+ /* 4095 cannot be a valid backreference in a 4096-byte page with >=4 bytes
+  * remaining. Reserve it as a single-stream explicit zero-run instruction.
+@@ -18,5 +22,16 @@ typedef uint8_t u8;
+ #define ALICE_LZOKD_MIN_MATCH 4U
+ unsigned int alice_lzokd_workspace(void);
+ int alice_lzokd_encode(void *work, const u8 *src, u8 *dst, unsigned int *len);
+-int alice_lzokd_decode(const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++int alice_lzokd_decode(void *work, const u8 *src, unsigned int len,
++                       u8 *dst, unsigned int *out_len);
++/* Internal only; no symbols exported outside the crypto codec. */
++int alice_lzokd_legacy_encode(void *work, const u8 *src, u8 *dst, unsigned int *len);
++int alice_lzokd_legacy_decode(const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++int alice_nx63_adaptive_encode(void *work, const u8 *src, u8 *dst, unsigned int *len);
++int alice_nx63_adaptive_decode(const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++int alice_nx63_compact_transcode(const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++int alice_nx63_compact_decode(u8 *scratch, const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++unsigned int alice_nx63_wordpack_try(void *work, const u8 *src, u8 *dst);
++int alice_nx63_wordpack_decode(const u8 *src, unsigned int len, u8 *dst, unsigned int *out_len);
++int alice_nx63_fallback_encode(void *work, const u8 *src, u8 *dst, unsigned int *len);
+ #endif
+diff --git a/crypto/lzokd_rle_adaptive.c b/crypto/lzokd_rle_adaptive.c
+new file mode 100644
+index 0000000..1d62bdf
+--- /dev/null
++++ b/crypto/lzokd_rle_adaptive.c
+@@ -0,0 +1,356 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* NX61 research: narrow-word packing and periodic fixed-lane packets.
++ * New packet headers are experimental, 0xa2 is decoded by NX60.
++ * No external backend, no I/O, 4 KiB blocks, bounded reads/writes. */
++#include "lzokd_rle.h"
++#include "../lib/lz4kd/lz4kd_private.h"
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#else
++#include <errno.h>
++#endif
++#define P 4096U
++#define PACK_HDR 0xa3U
++#define LANE_HDR 0xa4U
++#define BASE5_HDR 0xa5U
++static inline unsigned nzbyte_count(uint64_t x)
++{
++	uint64_t nz=(((x&0x7f7f7f7f7f7f7f7fULL)+0x7f7f7f7f7f7f7f7fULL)|x)&0x8080808080808080ULL;
++	return ((nz >> 7) * 0x0101010101010101ULL) >> 56;
++}
++static inline uint64_t pack8(uint64_t x, unsigned b)
++{
++	switch(b){
++	case 1:
++		x=(x|(x>>7))&0x0003000300030003ULL;
++		x=(x|(x>>14))&0x0000000f0000000fULL;
++		return (x|(x>>28))&0xffULL;
++	case 2:
++		x=(x|(x>>6))&0x000f000f000f000fULL;
++		x=(x|(x>>12))&0x000000ff000000ffULL;
++		return (x|(x>>24))&0xffffULL;
++	case 3:
++		x=(x|(x>>5))&0x003f003f003f003fULL;
++		x=(x|(x>>10))&0x00000fff00000fffULL;
++		return (x|(x>>20))&0xffffffULL;
++	default:
++		x=(x|(x>>4))&0x00ff00ff00ff00ffULL;
++		x=(x|(x>>8))&0x0000ffff0000ffffULL;
++		return (x|(x>>16))&0xffffffffULL;
++	}
++}
++static inline uint64_t unpack8(uint64_t x,unsigned b)
++{
++	switch(b){
++	case 1:
++		x=(x|(x<<28))&0x0000000f0000000fULL;
++		x=(x|(x<<14))&0x0003000300030003ULL;
++		return (x|(x<<7))&0x0101010101010101ULL;
++	case 2:
++		x=(x|(x<<24))&0x000000ff000000ffULL;
++		x=(x|(x<<12))&0x000f000f000f000fULL;
++		return (x|(x<<6))&0x0303030303030303ULL;
++	case 3:
++		x=(x|(x<<20))&0x00000fff00000fffULL;
++		x=(x|(x<<10))&0x003f003f003f003fULL;
++		return (x|(x<<5))&0x0707070707070707ULL;
++	default:
++		x=(x|(x<<16))&0x0000ffff0000ffffULL;
++		x=(x|(x<<8))&0x00ff00ff00ff00ffULL;
++		return (x|(x<<4))&0x0f0f0f0f0f0f0f0fULL;
++	}
++}
++/* Four base-5 digits in one 10-bit value; each entry expands to bytes. */
++static const uint32_t base5_table[625] = {
++	0x00000000U,0x00000001U,0x00000002U,0x00000003U,0x00000004U,0x00000100U,0x00000101U,0x00000102U,
++	0x00000103U,0x00000104U,0x00000200U,0x00000201U,0x00000202U,0x00000203U,0x00000204U,0x00000300U,
++	0x00000301U,0x00000302U,0x00000303U,0x00000304U,0x00000400U,0x00000401U,0x00000402U,0x00000403U,
++	0x00000404U,0x00010000U,0x00010001U,0x00010002U,0x00010003U,0x00010004U,0x00010100U,0x00010101U,
++	0x00010102U,0x00010103U,0x00010104U,0x00010200U,0x00010201U,0x00010202U,0x00010203U,0x00010204U,
++	0x00010300U,0x00010301U,0x00010302U,0x00010303U,0x00010304U,0x00010400U,0x00010401U,0x00010402U,
++	0x00010403U,0x00010404U,0x00020000U,0x00020001U,0x00020002U,0x00020003U,0x00020004U,0x00020100U,
++	0x00020101U,0x00020102U,0x00020103U,0x00020104U,0x00020200U,0x00020201U,0x00020202U,0x00020203U,
++	0x00020204U,0x00020300U,0x00020301U,0x00020302U,0x00020303U,0x00020304U,0x00020400U,0x00020401U,
++	0x00020402U,0x00020403U,0x00020404U,0x00030000U,0x00030001U,0x00030002U,0x00030003U,0x00030004U,
++	0x00030100U,0x00030101U,0x00030102U,0x00030103U,0x00030104U,0x00030200U,0x00030201U,0x00030202U,
++	0x00030203U,0x00030204U,0x00030300U,0x00030301U,0x00030302U,0x00030303U,0x00030304U,0x00030400U,
++	0x00030401U,0x00030402U,0x00030403U,0x00030404U,0x00040000U,0x00040001U,0x00040002U,0x00040003U,
++	0x00040004U,0x00040100U,0x00040101U,0x00040102U,0x00040103U,0x00040104U,0x00040200U,0x00040201U,
++	0x00040202U,0x00040203U,0x00040204U,0x00040300U,0x00040301U,0x00040302U,0x00040303U,0x00040304U,
++	0x00040400U,0x00040401U,0x00040402U,0x00040403U,0x00040404U,0x01000000U,0x01000001U,0x01000002U,
++	0x01000003U,0x01000004U,0x01000100U,0x01000101U,0x01000102U,0x01000103U,0x01000104U,0x01000200U,
++	0x01000201U,0x01000202U,0x01000203U,0x01000204U,0x01000300U,0x01000301U,0x01000302U,0x01000303U,
++	0x01000304U,0x01000400U,0x01000401U,0x01000402U,0x01000403U,0x01000404U,0x01010000U,0x01010001U,
++	0x01010002U,0x01010003U,0x01010004U,0x01010100U,0x01010101U,0x01010102U,0x01010103U,0x01010104U,
++	0x01010200U,0x01010201U,0x01010202U,0x01010203U,0x01010204U,0x01010300U,0x01010301U,0x01010302U,
++	0x01010303U,0x01010304U,0x01010400U,0x01010401U,0x01010402U,0x01010403U,0x01010404U,0x01020000U,
++	0x01020001U,0x01020002U,0x01020003U,0x01020004U,0x01020100U,0x01020101U,0x01020102U,0x01020103U,
++	0x01020104U,0x01020200U,0x01020201U,0x01020202U,0x01020203U,0x01020204U,0x01020300U,0x01020301U,
++	0x01020302U,0x01020303U,0x01020304U,0x01020400U,0x01020401U,0x01020402U,0x01020403U,0x01020404U,
++	0x01030000U,0x01030001U,0x01030002U,0x01030003U,0x01030004U,0x01030100U,0x01030101U,0x01030102U,
++	0x01030103U,0x01030104U,0x01030200U,0x01030201U,0x01030202U,0x01030203U,0x01030204U,0x01030300U,
++	0x01030301U,0x01030302U,0x01030303U,0x01030304U,0x01030400U,0x01030401U,0x01030402U,0x01030403U,
++	0x01030404U,0x01040000U,0x01040001U,0x01040002U,0x01040003U,0x01040004U,0x01040100U,0x01040101U,
++	0x01040102U,0x01040103U,0x01040104U,0x01040200U,0x01040201U,0x01040202U,0x01040203U,0x01040204U,
++	0x01040300U,0x01040301U,0x01040302U,0x01040303U,0x01040304U,0x01040400U,0x01040401U,0x01040402U,
++	0x01040403U,0x01040404U,0x02000000U,0x02000001U,0x02000002U,0x02000003U,0x02000004U,0x02000100U,
++	0x02000101U,0x02000102U,0x02000103U,0x02000104U,0x02000200U,0x02000201U,0x02000202U,0x02000203U,
++	0x02000204U,0x02000300U,0x02000301U,0x02000302U,0x02000303U,0x02000304U,0x02000400U,0x02000401U,
++	0x02000402U,0x02000403U,0x02000404U,0x02010000U,0x02010001U,0x02010002U,0x02010003U,0x02010004U,
++	0x02010100U,0x02010101U,0x02010102U,0x02010103U,0x02010104U,0x02010200U,0x02010201U,0x02010202U,
++	0x02010203U,0x02010204U,0x02010300U,0x02010301U,0x02010302U,0x02010303U,0x02010304U,0x02010400U,
++	0x02010401U,0x02010402U,0x02010403U,0x02010404U,0x02020000U,0x02020001U,0x02020002U,0x02020003U,
++	0x02020004U,0x02020100U,0x02020101U,0x02020102U,0x02020103U,0x02020104U,0x02020200U,0x02020201U,
++	0x02020202U,0x02020203U,0x02020204U,0x02020300U,0x02020301U,0x02020302U,0x02020303U,0x02020304U,
++	0x02020400U,0x02020401U,0x02020402U,0x02020403U,0x02020404U,0x02030000U,0x02030001U,0x02030002U,
++	0x02030003U,0x02030004U,0x02030100U,0x02030101U,0x02030102U,0x02030103U,0x02030104U,0x02030200U,
++	0x02030201U,0x02030202U,0x02030203U,0x02030204U,0x02030300U,0x02030301U,0x02030302U,0x02030303U,
++	0x02030304U,0x02030400U,0x02030401U,0x02030402U,0x02030403U,0x02030404U,0x02040000U,0x02040001U,
++	0x02040002U,0x02040003U,0x02040004U,0x02040100U,0x02040101U,0x02040102U,0x02040103U,0x02040104U,
++	0x02040200U,0x02040201U,0x02040202U,0x02040203U,0x02040204U,0x02040300U,0x02040301U,0x02040302U,
++	0x02040303U,0x02040304U,0x02040400U,0x02040401U,0x02040402U,0x02040403U,0x02040404U,0x03000000U,
++	0x03000001U,0x03000002U,0x03000003U,0x03000004U,0x03000100U,0x03000101U,0x03000102U,0x03000103U,
++	0x03000104U,0x03000200U,0x03000201U,0x03000202U,0x03000203U,0x03000204U,0x03000300U,0x03000301U,
++	0x03000302U,0x03000303U,0x03000304U,0x03000400U,0x03000401U,0x03000402U,0x03000403U,0x03000404U,
++	0x03010000U,0x03010001U,0x03010002U,0x03010003U,0x03010004U,0x03010100U,0x03010101U,0x03010102U,
++	0x03010103U,0x03010104U,0x03010200U,0x03010201U,0x03010202U,0x03010203U,0x03010204U,0x03010300U,
++	0x03010301U,0x03010302U,0x03010303U,0x03010304U,0x03010400U,0x03010401U,0x03010402U,0x03010403U,
++	0x03010404U,0x03020000U,0x03020001U,0x03020002U,0x03020003U,0x03020004U,0x03020100U,0x03020101U,
++	0x03020102U,0x03020103U,0x03020104U,0x03020200U,0x03020201U,0x03020202U,0x03020203U,0x03020204U,
++	0x03020300U,0x03020301U,0x03020302U,0x03020303U,0x03020304U,0x03020400U,0x03020401U,0x03020402U,
++	0x03020403U,0x03020404U,0x03030000U,0x03030001U,0x03030002U,0x03030003U,0x03030004U,0x03030100U,
++	0x03030101U,0x03030102U,0x03030103U,0x03030104U,0x03030200U,0x03030201U,0x03030202U,0x03030203U,
++	0x03030204U,0x03030300U,0x03030301U,0x03030302U,0x03030303U,0x03030304U,0x03030400U,0x03030401U,
++	0x03030402U,0x03030403U,0x03030404U,0x03040000U,0x03040001U,0x03040002U,0x03040003U,0x03040004U,
++	0x03040100U,0x03040101U,0x03040102U,0x03040103U,0x03040104U,0x03040200U,0x03040201U,0x03040202U,
++	0x03040203U,0x03040204U,0x03040300U,0x03040301U,0x03040302U,0x03040303U,0x03040304U,0x03040400U,
++	0x03040401U,0x03040402U,0x03040403U,0x03040404U,0x04000000U,0x04000001U,0x04000002U,0x04000003U,
++	0x04000004U,0x04000100U,0x04000101U,0x04000102U,0x04000103U,0x04000104U,0x04000200U,0x04000201U,
++	0x04000202U,0x04000203U,0x04000204U,0x04000300U,0x04000301U,0x04000302U,0x04000303U,0x04000304U,
++	0x04000400U,0x04000401U,0x04000402U,0x04000403U,0x04000404U,0x04010000U,0x04010001U,0x04010002U,
++	0x04010003U,0x04010004U,0x04010100U,0x04010101U,0x04010102U,0x04010103U,0x04010104U,0x04010200U,
++	0x04010201U,0x04010202U,0x04010203U,0x04010204U,0x04010300U,0x04010301U,0x04010302U,0x04010303U,
++	0x04010304U,0x04010400U,0x04010401U,0x04010402U,0x04010403U,0x04010404U,0x04020000U,0x04020001U,
++	0x04020002U,0x04020003U,0x04020004U,0x04020100U,0x04020101U,0x04020102U,0x04020103U,0x04020104U,
++	0x04020200U,0x04020201U,0x04020202U,0x04020203U,0x04020204U,0x04020300U,0x04020301U,0x04020302U,
++	0x04020303U,0x04020304U,0x04020400U,0x04020401U,0x04020402U,0x04020403U,0x04020404U,0x04030000U,
++	0x04030001U,0x04030002U,0x04030003U,0x04030004U,0x04030100U,0x04030101U,0x04030102U,0x04030103U,
++	0x04030104U,0x04030200U,0x04030201U,0x04030202U,0x04030203U,0x04030204U,0x04030300U,0x04030301U,
++	0x04030302U,0x04030303U,0x04030304U,0x04030400U,0x04030401U,0x04030402U,0x04030403U,0x04030404U,
++	0x04040000U,0x04040001U,0x04040002U,0x04040003U,0x04040004U,0x04040100U,0x04040101U,0x04040102U,
++	0x04040103U,0x04040104U,0x04040200U,0x04040201U,0x04040202U,0x04040203U,0x04040204U,0x04040300U,
++	0x04040301U,0x04040302U,0x04040303U,0x04040304U,0x04040400U,0x04040401U,0x04040402U,0x04040403U,
++	0x04040404U,
++};
++static inline uint64_t base5_pair(uint64_t x)
++{
++	x=(x+5*(x>>8))&0x00ff00ff00ff00ffULL;
++	x=(x+25*(x>>16))&0x0000ffff0000ffffULL;
++	return (x&0xffffU)|((x>>32)<<10);
++}
++static unsigned pack_base5(const u8 *in,u8 *out)
++{
++	u8 *op=out+1;
++	out[0]=BASE5_HDR;
++	for(unsigned i=0;i<P;i+=16){
++		uint64_t a=base5_pair(read8_at(in+i));
++		uint64_t b=base5_pair(read8_at(in+i+8));
++		uint64_t v=a|(b<<20);
++		m_copy(op,&v,5);op+=5;
++	}
++	return op-out;
++}
++static int unpack_base5(const u8 *in,unsigned len,u8 *out)
++{
++	if(len!=1+P*5/16)return -EINVAL;
++	const u8 *ip=in+1;
++	for(unsigned i=0;i<P;i+=16){
++		uint64_t v=0;m_copy(&v,ip,5);ip+=5;
++		unsigned a=v&1023,b=(v>>10)&1023,c=(v>>20)&1023,d=v>>30;
++		if(a>=625||b>=625||c>=625||d>=625)return -EINVAL;
++		m_copy(out+i,base5_table+a,4);m_copy(out+i+4,base5_table+b,4);
++		m_copy(out+i+8,base5_table+c,4);m_copy(out+i+12,base5_table+d,4);
++	}
++	return 0;
++}
++static inline uint64_t above4(uint64_t x)
++{
++	return (x>>2)&(x|(x>>1))&0x0101010101010101ULL;
++}
++static unsigned try_pack(const u8 *in,u8 *out)
++{
++	uint64_t sample=0,prev=read8_at(in),not5=0;
++	unsigned diversity=0;
++	for(unsigned i=0;i<64;i+=8){
++		uint64_t w=read8_at(in+i); sample|=w; not5|=above4(w); diversity+=w!=prev;prev=w;
++	}
++	if((sample&0xf0f0f0f0f0f0f0f0ULL)||diversity<5)return 0;
++	uint64_t all=sample;
++	for(unsigned i=64;i<P;i+=32){
++		uint64_t a=read8_at(in+i),b=read8_at(in+i+8),c=read8_at(in+i+16),d=read8_at(in+i+24);
++		all|=a|b|c|d;
++		if(all&0xf0f0f0f0f0f0f0f0ULL)return 0;
++		not5|=above4(a)|above4(b)|above4(c)|above4(d);
++	}
++	unsigned bits=all&0x0808080808080808ULL?4: all&0x0404040404040404ULL?3:all&0x0202020202020202ULL?2:1;
++	if(bits==3&&!not5)return pack_base5(in,out);
++	out[0]=PACK_HDR;out[1]=bits;
++	u8 *op=out+2;
++	/* Separate loops allow compile-time constant width and fixed stores. */
++#define PACK_LOOP(B) do { for(unsigned i=0;i<P;i+=8){uint64_t z=pack8(read8_at(in+i),B);m_copy(op,&z,B);op+=B;} }while(0)
++	switch(bits){case 1:PACK_LOOP(1);break;case 2:PACK_LOOP(2);break;case 3:PACK_LOOP(3);break;default:PACK_LOOP(4);break;}
++#undef PACK_LOOP
++	return op-out;
++}
++static int unpack_page(const u8 *in,unsigned len,u8*out)
++{
++	if(len<2)return -EINVAL;
++	unsigned b=in[1];if(b<1||b>4||len!=2+512*b)return -EINVAL;
++	const u8*ip=in+2;
++#define UNPACK_LOOP(B) do{for(unsigned i=0;i<P;i+=8){uint64_t y=0;m_copy(&y,ip,B);uint64_t x=unpack8(y,B);m_copy(out+i,&x,8);ip+=B;}}while(0)
++	switch(b){case 1:UNPACK_LOOP(1);break;case 2:UNPACK_LOOP(2);break;case 3:UNPACK_LOOP(3);break;default:UNPACK_LOOP(4);break;}
++#undef UNPACK_LOOP
++	return 0;
++}
++/* Candidate period search: 8/16/32/64/128 are common machine layouts;
++ * other strides 2..32 are considered only with a substantial 8B match
++ * at two sample locations. No full scan for clearly variable pages. */
++static unsigned lane_encode(const u8*in,u8*out,unsigned best,unsigned limit)
++{
++	unsigned s=best, rows=P/s, tail=P%s,nvar=0;
++	u8 dif[128]={0},pos[128],mask[16]={0};
++	/* Accumulate exact byte differences from the first row, abort if no
++	 * stable lanes survive the sample. Bounds cover only full rows. */
++	for(unsigned r=1;r<rows;r++){
++		const u8 *q=in+r*s;unsigned j=0;
++		for(;j+8<=s;j+=8){uint64_t v=read8_at(dif+j)|(read8_at(q+j)^read8_at(in+j));m_copy(dif+j,&v,8);}
++		for(;j<s;j++)dif[j]|=q[j]^in[j];
++		if(r==7){unsigned n=0;for(j=0;j<s;j++)n+=!!dif[j];if(n*8>limit*s)return 0;}
++	}
++	unsigned fixed_zero=1;
++	for(unsigned j=0;j<s;j++){
++		if(dif[j]){pos[nvar++]=j;mask[j/8]|=1U<<(j%8);}
++		else if(in[j])fixed_zero=0;
++	}
++	if(nvar*8>limit*s)return 0;
++	/* A wide lane mask is only useful if its variable bytes do not
++	 * conceal moving zero-runs from a different true period. */
++	if(s==128&&nvar>32){
++		unsigned nz=0;
++		for(unsigned r=0;r<rows;r+=rows/4)
++			for(unsigned j=0;j<nvar;j++)nz+=!in[r*s+pos[j]];
++		if(nz*10>4*nvar)return 0;
++	}
++	unsigned mb=(s+7)/8, fixed=fixed_zero?0:s-nvar;
++	unsigned need=3+mb+fixed+rows*nvar+tail;
++	if(need>=P || (best!=128 && need>1032))return 0;
++	out[0]=LANE_HDR;out[1]=s;out[2]=fixed_zero;
++	u8*op=out+3;m_copy(op,mask,mb);op+=mb;
++	if(!fixed_zero)for(unsigned j=0;j<s;j++)if(!dif[j])*op++=in[j];
++	/* Optimize the most common short contiguous variable spans. */
++	if(nvar && pos[nvar-1]==pos[0]+nvar-1 && nvar>4){
++		for(unsigned r=0;r<rows;r++){m_copy(op,in+r*s+pos[0],nvar);op+=nvar;}
++	}else if(nvar==2&&pos[1]==pos[0]+1){
++		for(unsigned r=0;r<rows;r++){m_copy(op,in+r*s+pos[0],2);op+=2;}
++	}else if(nvar==4&&pos[3]==pos[0]+3){
++		for(unsigned r=0;r<rows;r++){m_copy(op,in+r*s+pos[0],4);op+=4;}
++	}else{
++		for(unsigned r=0;r<rows;r++)for(unsigned j=0;j<nvar;j++)*op++=in[r*s+pos[j]];
++	}
++	m_copy(op,in+rows*s,tail);op+=tail;
++	return op-out;
++}
++static unsigned try_lane(const u8*in,u8*out)
++{
++	const unsigned common[]={8,16,32,64,128};
++	unsigned best=0; unsigned bestn=9;
++	uint64_t a=read8_at(in+24), b=read8_at(in+160);
++	for(unsigned j=0;j<5;j++){
++		unsigned s=common[j];uint64_t x=(a^read8_at(in+24+s))|(b^read8_at(in+160+s));
++		unsigned n=nzbyte_count(x);
++		if(n<=3&&n<bestn){best=s;bestn=n;}
++	}
++	if(bestn>1){
++		for(unsigned s=2;s<=32;s++){
++			uint64_t x=(a^read8_at(in+24+s))|(b^read8_at(in+160+s));
++			unsigned n=nzbyte_count(x);
++			if(n<bestn&&n<=2){best=s;bestn=n;}
++		}
++	}
++	if(best){
++		unsigned n=lane_encode(in,out,best,4);
++		if(n)return n;
++	}
++	/* Detect repeated sparse machine rows with a measurable zero-byte
++	 * footprint, even when the best short stride was a false positive. */
++	unsigned z=0;
++	for(unsigned off=0;off<128;off+=8){
++		uint64_t v=read8_at(in+off)|read8_at(in+128+off)|
++			read8_at(in+256+off)|read8_at(in+384+off);
++		z+=!v;
++	}
++	uint64_t high=0;
++	for(unsigned off=0;off<256;off+=8)high|=read8_at(in+off);
++	if(z>=2 && (high&0x8080808080808080ULL))
++		return lane_encode(in,out,128,7);
++	return 0;
++}
++
++static int lane_page(const u8*in,unsigned len,u8*out)
++{
++	if(len<4)return -EINVAL;
++	unsigned s=in[1],zero=in[2];
++	if(s<2||s>128||zero>1)return -EINVAL;
++	unsigned mb=(s+7)/8,rows=P/s,tail=P%s,nvar=0;
++	if(len<3+mb)return -EINVAL;
++	const u8 *mask=in+3,*ip=mask+mb;
++	if(s%8&&(mask[mb-1]>>(s%8)))return -EINVAL;
++	u8 templ[128]={0},pos[128];
++	for(unsigned j=0;j<s;j++){
++		if(mask[j/8]&(1U<<(j%8)))pos[nvar++]=j;
++	}
++	unsigned fixed=zero?0:s-nvar;
++	if(nvar*8>(s==128?7:4)*s||len!=3+mb+fixed+rows*nvar+tail)return -EINVAL;
++	if(!zero)for(unsigned j=0;j<s;j++)if(!(mask[j/8]&(1U<<(j%8))))templ[j]=*ip++;
++	if(zero && nvar && pos[nvar-1]==pos[0]+nvar-1 && nvar>4){
++		m_set(out,0,P);
++		for(unsigned r=0;r<rows;r++){m_copy(out+r*s+pos[0],ip,nvar);ip+=nvar;}
++	}else if(s==8){
++		uint64_t t=read8_at(templ);
++		if(nvar==2&&pos[1]==pos[0]+1){
++			for(unsigned r=0;r<rows;r++){m_copy(out+8*r,&t,8);m_copy(out+8*r+pos[0],ip,2);ip+=2;}
++		}else{
++			for(unsigned r=0;r<rows;r++){m_copy(out+8*r,&t,8);for(unsigned j=0;j<nvar;j++)out[8*r+pos[j]]=*ip++;}
++		}
++	}else{
++		for(unsigned r=0;r<rows;r++){m_copy(out+r*s,templ,s);for(unsigned j=0;j<nvar;j++)out[r*s+pos[j]]=*ip++;}
++	}
++	m_copy(out+rows*s,ip,tail);
++	return 0;
++}
++int alice_nx63_adaptive_encode(void*work,const u8*src,u8*dst,unsigned int*len)
++{
++	if(*len<2*P)return -ENOSPC;
++	unsigned n=try_pack(src,dst);
++	if(!n){
++		uint64_t a=read8_at(src),b=read8_at(src+8),c=read8_at(src+16),d=read8_at(src+24);
++		if((a!=b||b!=c||c!=d) || (read8_at(src+128)!=read8_at(src+136)) ||
++		   (read8_at(src+96)!=read8_at(src+104)))
++			n=try_lane(src,dst);
++	}
++	if(n){*len=n;return 0;}
++	return alice_lzokd_legacy_encode(work,src,dst,len);
++}
++int alice_nx63_adaptive_decode(const u8*src,unsigned len,u8*dst,unsigned*out_len)
++{
++	if(*out_len<P)return -ENOSPC;
++	if(!len||len>=P||src[0]==ALICE_LZOKD_HEADER)return alice_lzokd_legacy_decode(src,len,dst,out_len);
++	int rc;
++	if(src[0]==PACK_HDR)rc=unpack_page(src,len,dst);
++	else if(src[0]==LANE_HDR)rc=lane_page(src,len,dst);
++	else if(src[0]==BASE5_HDR)rc=unpack_base5(src,len,dst);
++	else return -EINVAL;
++	if (!rc)
++		*out_len = P;
++	return rc;
++}
+diff --git a/crypto/lzokd_rle_compact.c b/crypto/lzokd_rle_compact.c
+new file mode 100644
+index 0000000..043ed17
+--- /dev/null
++++ b/crypto/lzokd_rle_compact.c
+@@ -0,0 +1,113 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* NX62 Fast7: compact token and separate literal stream.
++ * Workspace: 8192 bytes hash. Output scratch capacity: 8192 bytes.
++ * A6 header; 2 byte token-stream length, 2 byte literal count, 1 mode.
++ * little-endian packed tags; raw or SWAR seven-bit literals only.
++ */
++#include "lzokd_rle.h"
++#include "../lib/lz4kd/lz4kd_private.h"
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/string.h>
++#else
++#include <errno.h>
++#include <string.h>
++#endif
++#define P 4096
++#define HDR 0xa6
++#define MIN 3
++static inline u8* extput(u8*p,unsigned v,unsigned cap){if(v>=cap){v-=cap;if(v>=128){*p++=(v&127)|128;v>>=7;}*p++=v;}return p;}
++static inline const u8* extget(const u8*p,const u8*end,unsigned*v,unsigned cap){if(*v<cap)return p;if(p>=end)return 0;unsigned n=*p++;if(n&128){if(p>=end||!*p||*p>=128)return 0;n=(n&127)|*p++<<7;}*v+=n;return *v<=P?p:0;}
++static inline u8* tok(u8*t,unsigned off,unsigned l,unsigned m){
++ /* short 16-bit: low bit 1, 7-bit offset (0=zero), 4 match,4 literal.
++  * long 24-bit: low bit 0, 12 offset (4095=zero, 0=terminal),
++  * 6 match,5 literal. Extensions for max fields. */
++ if((off<=127||off==4095)&&off&&l<=15&&m<=15){unsigned z=1|((off==4095?0:off)<<1)|(m<<8)|(l<<12);*t++=z;*t++=z>>8;return t;}
++ unsigned z=(off<<1)|((m<63?m:63)<<13)|((l<31?l:31)<<19);
++ *t++=z;*t++=z>>8;*t++=z>>16;t=extput(t,l,31);return extput(t,m,63);
++}
++int alice_nx63_compact_decode(u8 *literals,const u8*src,unsigned len,u8*dst,unsigned*out){
++ if(*out<P)return -ENOSPC;
++ if(len<6||len>=P||src[0]!=HDR)return -EINVAL;
++ unsigned tn=src[1]|src[2]<<8,ln=src[3]|src[4]<<8,mode=src[5];
++ if(tn>len-6||ln>P||(mode!=0&&mode!=3))return -EINVAL;
++ const u8*ip=src+6,*te=ip+tn,*lp=te,*end=src+len;
++ /* Literal scratch is preallocated per crypto context. */
++ if(mode==3){
++  if((unsigned)(end-lp)!=(ln*7+7)/8)return -EINVAL;
++  unsigned j=0;
++  for(;j+8<=ln;j+=8){uint64_t x=0;memcpy(&x,lp,7);lp+=7;
++   x=(x&0x000000000fffffffULL)|((x&0x00fffffff0000000ULL)<<4);
++   x=(x&0x00003fff00003fffULL)|((x&0x0fffc0000fffc000ULL)<<2);
++   x=(x&0x007f007f007f007fULL)|((x&0x3f803f803f803f80ULL)<<1);
++   memcpy(literals+j,&x,8);
++  }
++  unsigned bits=0;uint64_t x=0;while(lp<end){x|=(uint64_t)*lp++<<bits;bits+=8;}
++  for(;j<ln;j++){if(bits<7)return -EINVAL;literals[j]=x&127;x>>=7;bits-=7;}
++  if (x) return -EINVAL;
++  lp=literals;
++ }else if((unsigned)(end-lp)!=ln)return -EINVAL;
++ const u8*le=lp+ln;unsigned op=0;
++ while(ip<te){
++  unsigned z=*ip++,l,m,off;
++  if(z&1){if(ip==te)return -EINVAL;z|=*ip++<<8;off=(z>>1)&127;if(!off)off=4095;l=z>>12;m=(z>>8)&15;}
++  else{if(te-ip<2)return -EINVAL;z|=ip[0]<<8|ip[1]<<16;ip+=2;off=(z>>1)&4095;l=z>>19;m=(z>>13)&63;
++   ip=extget(ip,te,&l,31);if(!ip)return -EINVAL;ip=extget(ip,te,&m,63);if(!ip)return -EINVAL;}
++  if(l<=32&&m<=29&&off>=8&&off!=4095&&
++     (unsigned)(le-lp)>=32&&P-op>=l+32&&off<=op+l){
++   memcpy(dst+op,lp,32);op+=l;lp+=l;
++   memcpy(dst+op,dst+op-off,8);
++   memcpy(dst+op+8,dst+op+8-off,8);
++   if(m>13){memcpy(dst+op+16,dst+op+16-off,8);memcpy(dst+op+24,dst+op+24-off,8);}
++   op+=m+MIN;continue;
++  }
++  if(l>(unsigned)(le-lp)||l>P-op)return -EINVAL;
++  memcpy(dst+op,lp,l);op+=l;lp+=l;
++  if(!off){if(m||op!=P||ip!=te||lp!=le)return -EINVAL;*out=P;return 0;}
++  m+=MIN;if(m>P-op)return -EINVAL;
++  if(off==4095)memset(dst+op,0,m);
++  else{if(off>op)return -EINVAL; if(off>=m)memcpy(dst+op,dst+op-off,m);else if(off==1)memset(dst+op,dst[op-1],m);else {unsigned n=off;memcpy(dst+op,dst+op-off,off);while(n<m){unsigned a=n<m-n?n:m-n;memcpy(dst+op+n,dst+op,a);n+=a;}}}
++  op+=m;
++ }
++ if (op!=P||lp!=le) return -EINVAL;
++ *out=P;return 0;
++}
++/* Transcode valid NX60 token data without a second dictionary lookup. */
++int alice_nx63_compact_transcode(const u8*src,unsigned n,u8*dst,unsigned*out){
++ if(n<4||n>=P||src[0]!=0xa2)return -EINVAL;
++ const u8*ip=src+1,*end=src+n;
++ u8*tp=dst+6,*lp=dst+4096;
++ while(ip<end){
++  if(end-ip<3)return -EINVAL;
++  unsigned z=ip[0]|ip[1]<<8|ip[2]<<16;ip+=3;
++  unsigned off=z&4095,l=z>>18,m=(z>>12)&63;
++  ip=extget(ip,end,&l,63);if(!ip||l>(unsigned)(end-ip)||l>(unsigned)(dst+8192-lp))return -EINVAL;
++  memcpy(lp,ip,l);ip+=l;lp+=l;
++  ip=extget(ip,end,&m,63);if(!ip)return -EINVAL;
++  if(tp+8>=dst+4096)return -EINVAL;
++  tp=tok(tp,off,l,off?m+1:0);
++ }
++ unsigned tn=tp-(dst+6),ln=lp-(dst+4096);unsigned b=ln,mode=0;
++ /* ASCII narrow-literal packet: 8 seven-bit bytes -> 7 bytes.
++  * Use no entropy tree; process words using shift/mask. */
++ uint64_t all=0;unsigned i=0;
++ for(;i+8<=ln;i+=8)all|=read8_at(dst+4096+i);
++ for(;i<ln;i++)all|=(uint64_t)dst[4096+i];
++ if(!(all&0x8080808080808080ULL)){mode=3;b=(ln*7+7)/8;}
++ if(6+tn+b+48>=n)return -ENOSPC;
++ dst[0]=HDR;dst[1]=tn;dst[2]=tn>>8;dst[3]=ln;dst[4]=ln>>8;dst[5]=mode;
++ if(mode==3){
++  const u8*src=dst+4096;unsigned j=0;
++  for(;j+8<=ln;j+=8){
++   uint64_t x=read8_at(src+j);
++   x=(x&0x007f007f007f007fULL)|((x&0x7f007f007f007f00ULL)>>1);
++   x=(x&0x00003fff00003fffULL)|((x&0x3fff00003fff0000ULL)>>2);
++   x=(x&0x000000000fffffffULL)|((x&0x0fffffff00000000ULL)>>4);
++   memcpy(tp,&x,7);tp+=7;
++  }
++  unsigned bits=0;uint64_t x=0;
++  for(;j<ln;j++){x|=(uint64_t)src[j]<<bits;bits+=7;}
++  while(bits){*tp++=x;x>>=8;if(bits<=8)break;bits-=8;}
++ }else memcpy(tp,dst+4096,ln);
++ *out=6+tn+b;return 0;
++}
+diff --git a/crypto/lzokd_rle_decode.c b/crypto/lzokd_rle_decode.c
+index 2511f18..f340d5d 100644
+--- a/crypto/lzokd_rle_decode.c
++++ b/crypto/lzokd_rle_decode.c
+@@ -103,7 +103,7 @@ static inline void copy_match(u8 *op, unsigned int offset, unsigned int run, u8
+ 	}
+ }
+ 
+-int alice_lzokd_decode(const u8 *src, unsigned int len, u8 *dst,
++int alice_lzokd_legacy_decode(const u8 *src, unsigned int len, u8 *dst,
+ 			unsigned int *out_len)
+ {
+ 	const u8 *ip = src;
+@@ -133,21 +133,26 @@ int alice_lzokd_decode(const u8 *src, unsigned int len, u8 *dst,
+ 		match = (tag >> 12) & FIELD_MAX;
+ 		literal = tag >> 18;
+ 		/* A normal short dictionary token requires no extension byte.
+-		 * Both fixed-width stores remain within the verified page.
+-		 * Offset >= 8 ensures each 8-byte source is already produced.
++		 * Fixed-width literal and ordered dictionary stores stay inside
++		 * the verified input/output spans. Offset >= 8 ensures each
++		 * source is already produced by earlier output or by a previous
++		 * ordered 8-byte copy. Extra writes beyond the committed prefix
++		 * remain within the page and are overwritten before use.
+ 		 */
+-		if (likely(literal <= 8 && match <= 12 && offset >= 8 &&
++		if (likely(literal <= 32 && match <= 28 && offset >= 8 &&
+ 			   offset != ALICE_LZOKD_ZERO &&
+-			   (size_t)(end - ip) >= 8 &&
+-			   (size_t)(out_end - op) >= literal + 16 &&
++			   (size_t)(end - ip) >= 32 &&
++			   (size_t)(out_end - op) >= literal + 32 &&
+ 			   offset <= (size_t)(op - dst) + literal)) {
+-			if (literal)
+-				m_copy(op, ip, 8);
++			m_copy(op, ip, 32);
+ 			ip += literal;
+ 			op += literal;
+ 			m_copy(op, op - offset, 8);
+-			if (match > 4)
+-				m_copy(op + 8, op + 8 - offset, 8);
++			m_copy(op + 8, op + 8 - offset, 8);
++			if (match > 12) {
++				m_copy(op + 16, op + 16 - offset, 8);
++				m_copy(op + 24, op + 24 - offset, 8);
++			}
+ 			op += match + ALICE_LZOKD_MIN_MATCH;
+ 			if (op == out_end) {
+ 				if (ip != end)
+diff --git a/crypto/lzokd_rle_encode.c b/crypto/lzokd_rle_encode.c
+index 77ed33b..66def8e 100644
+--- a/crypto/lzokd_rle_encode.c
++++ b/crypto/lzokd_rle_encode.c
+@@ -19,11 +19,6 @@
+ #define STEP_LOG2 5U
+ #define FIELD_MAX 63U
+ 
+-unsigned int alice_lzokd_workspace(void)
+-{
+-	return ALICE_LZOKD_WORKSPACE;
+-}
+-
+ /* Same stream uses compact bounded base-128 extensions for long literals,
+  * matches and zero runs. Page bounds guarantee at most two bytes.
+  */
+@@ -166,51 +161,58 @@ static inline const u8 *zero_end(const u8 *r, const u8 *end)
+ /* Search is token-based within ONE codec, not selection between codecs.
+  * Dictionary and zero instructions can freely interleave in a page.
+  */
+-static inline bool token(const u8 *base, uint16_t *ht, const u8 *r,
+-			 const u8 *end, unsigned int *offset,
+-			 const u8 **finish)
++/* Probe only the dictionary/zero-run start. Finish a successful match
++ * once in the shared path, instead of expanding both search probes.
++ * The 13-bit probe code is internal only. The 0x1000 flag marks a
++ * long zero candidate; its low 12 bits store the previous position.
++ * The dictionary is zero-initialized and updated in increasing order,
++ * so at pos > 0 every previous position is strictly before pos.
++ * finish_token converts the flagged code to an ordinary wire offset.
++ */
++#define LONG_ZERO_FLAG 4096U
++static inline unsigned int probe_match(const u8 *base, uint16_t *ht, const u8 *r)
+ {
+ 	uint64_t word = read8_at(r);
+ 	unsigned int h = hash64v_5b(word, HT_LOG2);
+-	const u8 *q = base + ht[h];
++	unsigned int prev = ht[h];
++	unsigned int pos = r - base;
++	ht[h] = pos;
++	if (likely((uint32_t)word != 0)) {
++		if (equal4pv(base + prev, word) && pos)
++			return pos - prev;
++		return 0;
++	}
++	if (!word)
++		return LONG_ZERO_FLAG | prev;
++	if (pos && read4_at(base + prev) == 0)
++		return pos - prev;
++	return ALICE_LZOKD_ZERO;
++}
+ 
+-	ht[h] = r - base;
+-	if (unlikely((uint32_t)word == 0) && !word) {
++static inline const u8 *finish_token(const u8 *base, const u8 *r,
++				      const u8 *end, unsigned int *offset)
++{
++	unsigned int code = *offset;
++	if (code >= LONG_ZERO_FLAG) {
++		const u8 *q = base + (code & (LONG_ZERO_FLAG - 1));
+ 		const u8 *z = zero_end(r + 8, end);
+-
+ 		*offset = ALICE_LZOKD_ZERO;
+-		*finish = z;
+-		/* If a dictionary match spans the end of the zero run, use
+-		 * the longer match, avoiding unnecessary token fragmentation.
+-		 */
+-		if (q < r && z < end &&
+-		    read4_at(q) == 0 && q[z - r] == *z) {
++		if (q < r && z < end && read4_at(q) == 0 &&
++		    q[z - r] == *z) {
+ 			const u8 *m = match_end(q + 4, r + 4, end);
+-
+ 			if (m > z) {
+ 				*offset = r - q;
+-				*finish = m;
++				return m;
+ 			}
+ 		}
+-		return true;
+-	}
+-	if (q < r && equal4pv(q, word)) {
+-		*offset = r - q;
+-		*finish = match_end(q + 4, r + 4, end);
+-		return true;
+-	}
+-	/* A four-to-seven-byte zero run can still be represented without
+-	 * any prior zero in the dictionary.
+-	 */
+-	if (unlikely((uint32_t)word == 0)) {
+-		*offset = ALICE_LZOKD_ZERO;
+-		*finish = zero_end(r + 4, end);
+-		return true;
++		return z;
+ 	}
+-	return false;
++	if (code == ALICE_LZOKD_ZERO)
++		return zero_end(r + 4, end);
++	return match_end(r - code + 4, r + 4, end);
+ }
+ 
+-int alice_lzokd_encode(void *work, const u8 *src, u8 *dst, unsigned int *len)
++int alice_lzokd_legacy_encode(void *work, const u8 *src, u8 *dst, unsigned int *len)
+ {
+ 	uint16_t *ht = work;
+ 	const u8 *end = src + ALICE_LZOKD_PAGE;
+@@ -230,12 +232,12 @@ int alice_lzokd_encode(void *work, const u8 *src, u8 *dst, unsigned int *len)
+ 		unsigned int step = 1U << STEP_LOG2;
+ 
+ 		for (;;) {
+-			if (token(src, ht, r, end, &offset, &finish))
++			if ((offset = probe_match(src, ht, r)) != 0)
+ 				break;
+ 			r++;
+ 			if (r > safe)
+ 				goto tail;
+-			if (token(src, ht, r, end, &offset, &finish))
++			if ((offset = probe_match(src, ht, r)) != 0)
+ 				break;
+ 			if ((++step >> STEP_LOG2) > (size_t)(safe - r))
+ 				goto tail;
+@@ -243,6 +245,7 @@ int alice_lzokd_encode(void *work, const u8 *src, u8 *dst, unsigned int *len)
+ 			if (r > safe)
+ 				goto tail;
+ 		}
++		finish = finish_token(src, r, end, &offset);
+ 		/* Recover any leading zeros skipped by the adaptive search. */
+ 		if (offset == ALICE_LZOKD_ZERO)
+ 			while (r > literal && !r[-1])
+diff --git a/crypto/lzokd_rle_nx63.c b/crypto/lzokd_rle_nx63.c
+new file mode 100644
+index 0000000..e342f91
+--- /dev/null
++++ b/crypto/lzokd_rle_nx63.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ALICE NX63 WordPack dispatch. All candidates are the same codec.
++ * The per-tfm workspace holds separate hash, 8 KiB transcode, 8 KiB
++ * comparison and 4 KiB decoder scratch. No allocation on the hot path,
++ * no page-sized kernel stack arrays, no floating-point/SIMD.
++ */
++#include "lzokd_rle.h"
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/string.h>
++#else
++#include <errno.h>
++#include <string.h>
++#endif
++
++unsigned int alice_lzokd_workspace(void)
++{
++	return ALICE_LZOKD_NX63_WORKSPACE;
++}
++
++int alice_nx63_fallback_encode(void *w, const u8 *p, u8 *q,
++			       unsigned int *n)
++{
++	int rc = alice_nx63_adaptive_encode(w, p, q, n);
++	unsigned int s = 8192;
++	u8 *tmp = (u8 *)w + ALICE_LZOKD_PACK_SCRATCH;
++
++	if (rc)
++		return rc;
++	if (*n < 400 || *n > 3600 || q[0] != ALICE_LZOKD_HEADER)
++		return 0;
++	rc = alice_nx63_compact_transcode(q, *n, tmp, &s);
++	if (!rc && s < *n) {
++		memcpy(q, tmp, s);
++		*n = s;
++	}
++	return 0;
++}
++
++/* Avoid bypassing LZ on arrays of repeating words and mixed regions. */
++static int uncertain(const u8 *p, const u8 *q)
++{
++	unsigned int w, nk = 0, nz = 0, j, zflag;
++	uint64_t keys[32];
++
++	if (q[0] == 0xa8 && (q[1] & 8))
++		return 1;
++	w = q[1] & 1 ? 8 : 4;
++	for (j = 0; j < 32; j++) {
++		uint64_t v = 0;
++		unsigned int k;
++
++		memcpy(&v, p + j * 128, w);
++		if (!v)
++			continue;
++		nz++;
++		for (k = 0; k < nk && keys[k] != v; k++)
++			;
++		if (k == nk)
++			keys[nk++] = v;
++	}
++	zflag = q[0] == 0xa7 ? q[1] & 2 : q[1] & 4;
++	return nz < 8 || nk * 8 < nz * 7 || (zflag && nz == 32);
++}
++
++int alice_lzokd_encode(void *w, const u8 *p, u8 *q, unsigned int *n)
++{
++	unsigned int z;
++
++	if (*n < 8192)
++		return -ENOSPC;
++
++	z = alice_nx63_wordpack_try(w, p, q);
++	if (z) {
++		if (uncertain(p, q)) {
++			u8 *tmp = (u8 *)w + ALICE_LZOKD_CANDIDATE_SCRATCH;
++			unsigned int m = 8192;
++
++			if (!alice_nx63_fallback_encode(w, p, tmp, &m) && m < z) {
++				memcpy(q, tmp, m);
++				z = m;
++			}
++		}
++		*n = z;
++		return 0;
++	}
++	return alice_nx63_fallback_encode(w, p, q, n);
++}
++
++int alice_lzokd_decode(void *work, const u8 *p, unsigned int n, u8 *q,
++		       unsigned int *d)
++{
++	if (!n || n > ALICE_LZOKD_PAGE)
++		return -EINVAL;
++	if (*d < ALICE_LZOKD_PAGE)
++		return -ENOSPC;
++	if (n < ALICE_LZOKD_PAGE) {
++		if (p[0] == 0xa7 || p[0] == 0xa8)
++			return alice_nx63_wordpack_decode(p, n, q, d);
++		if (p[0] == 0xa6)
++			return alice_nx63_compact_decode((u8 *)work +
++					ALICE_LZOKD_DECODE_SCRATCH, p, n, q, d);
++	}
++	return alice_nx63_adaptive_decode(p, n, q, d);
++}
+diff --git a/crypto/lzokd_rle_wordpack.c b/crypto/lzokd_rle_wordpack.c
+new file mode 100644
+index 0000000..aff2835
+--- /dev/null
++++ b/crypto/lzokd_rle_wordpack.c
+@@ -0,0 +1,203 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * NX63 research, independent implementation.
++ * 0xa7: page base + unsigned deltas, optionally zero mask.
++ * Inspired by published Base-Delta-Immediate (PACT 2012).
++ * 0xa8: per-page partial-word dictionary, inspired by WKdm (USENIX 1999).
++ * No external compression backend; bounded 4 KiB page and 8 KiB output.
++ * New formats little endian. Host prototype, not kernel integration.
++ */
++#include "lzokd_rle.h"
++#include "../lib/lz4kd/lz4kd_private.h"
++#ifdef __KERNEL__
++#include <linux/string.h>
++#include <linux/errno.h>
++#else
++#include <string.h>
++#include <errno.h>
++#endif
++#define P 4096
++#define DHEAD 0xa7
++#define WHEAD 0xa8
++static inline uint64_t loadw(const u8*p,unsigned w){
++ if(w==8)return read8_at(p);
++ if(w==4)return read4_at(p);
++ if(w==1)return *p;
++ if(w==2){uint16_t x;memcpy(&x,p,2);return x;}uint64_t x=0;memcpy(&x,p,w);return x;
++}
++static inline void storew(u8*p,uint64_t x,unsigned w){
++ if(w==8){memcpy(p,&x,8);return;}if(w==4){uint32_t y=x;memcpy(p,&y,4);return;}
++ if(w==2){uint16_t y=x;memcpy(p,&y,2);return;}if(w==1){*p=x;return;}memcpy(p,&x,w);
++}
++static inline unsigned width(uint64_t x){return x?64-__builtin_clzll(x):0;}
++/* Scalar byte population count; avoid a libgcc helper or SIMD in kernel. */
++static inline unsigned pop8(unsigned x){
++ x-=((x>>1)&0x55U);x=(x&0x33U)+((x>>2)&0x33U);return (x+(x>>4))&15U;
++}
++static inline unsigned sample_delta(const u8*p,unsigned w){
++ unsigned seen=0,changes=0;uint64_t lo=(~(uint64_t)0),hi=0,prev=0;
++ for(unsigned a=0;a<4;a++)for(unsigned j=0;j<4;j++){
++  uint64_t v=loadw(p+a*1024+j*w,w);if(!v)continue;
++  if(v<lo)lo=v;
++  if(v>hi)hi=v;
++  changes+=v!=prev;prev=v;seen++;
++ }
++ if(seen<4||changes<4||hi<(w==8?65536:256))return 0;
++ unsigned b=width(hi-lo);
++ return b<=(w==8?16:10);
++}
++static unsigned delta_encode(const u8*p,u8*q,unsigned w){
++ unsigned n=P/w,nz=0;uint64_t lo=(~(uint64_t)0),hi=0;
++ for(unsigned i=0;i<n;i++){
++  uint64_t x=loadw(p+i*w,w);if(!x)continue;
++  if(x<lo)lo=x;
++  if(x>hi)hi=x;
++  nz++;
++ }
++ if(!nz)return 0;
++ unsigned b=width(hi-lo),mask=nz!=n;
++ if(b>(w==8?16:10))return 0;
++ unsigned size=3+w+(mask?n/8:0)+(nz*b+7)/8;
++ if(size>1433)return 0;
++ q[0]=DHEAD;q[1]=(w==8)|((!!mask)<<1);q[2]=b;storew(q+3,lo,w);
++ u8 *m=q+3+w,*out=m+(mask?n/8:0);
++ if(mask)memset(m,0,n/8);
++ if(!mask&&b==8){
++  for(unsigned i=0;i<n;i++)out[i]=(u8)(loadw(p+i*w,w)-lo);
++ }else if(!mask&&b==16){
++  for(unsigned i=0;i<n;i++){uint16_t d=loadw(p+i*w,w)-lo;memcpy(out+2*i,&d,2);}
++ }else{
++  uint64_t acc=0;unsigned nb=0;
++  for(unsigned i=0;i<n;i++){
++   uint64_t v=loadw(p+i*w,w);if(!v)continue;
++   if(mask)m[i/8]|=1U<<(i%8);
++   acc|=(v-lo)<<nb;nb+=b;
++   if(nb>=8){*out++=acc;acc>>=8;nb-=8;if(nb>=8){*out++=acc;acc>>=8;nb-=8;}}
++  }
++  if(nb)*out++=acc;
++ }
++ return size;
++}
++static int delta_decode(const u8*p,unsigned len,u8*q){
++ if(len<7||p[1]>3)return -EINVAL;
++ unsigned w=p[1]&1?8:4,mask=(p[1]>>1)&1,b=p[2],n=P/w;
++ if(b>(w==8?16:10)||len<3+w+(mask?n/8:0))return -EINVAL;
++ uint64_t lo=loadw(p+3,w);
++ if(!lo)return -EINVAL;
++ const u8*m=p+3+w,*in=m+(mask?n/8:0),*end=p+len;
++ unsigned nz=n;
++ if(mask){nz=0;for(unsigned i=0;i<n/8;i++)nz+=pop8(m[i]);if(!nz||nz==n)return -EINVAL;}
++ if((unsigned)(end-in)!=(nz*b+7)/8)return -EINVAL;
++ uint64_t mx=w==8?(~(uint64_t)0):(~(uint32_t)0);
++ if(!mask&&b==8 && lo<=mx-255){
++  for(unsigned i=0;i<n;i++)storew(q+i*w,lo+in[i],w);
++  return 0;
++ }
++ if(!mask&&b==16 && lo<=mx-65535){
++  for(unsigned i=0;i<n;i++){uint16_t v;memcpy(&v,in+2*i,2);storew(q+i*w,lo+v,w);}
++  return 0;
++ }
++ uint64_t acc=0,dm=(1ULL<<b)-1;unsigned nb=0;
++ for(unsigned i=0;i<n;i++){
++  if(mask&&!(m[i/8]&(1U<<(i%8)))){storew(q+i*w,0,w);continue;}
++  while(nb<b){if(in>=end)return -EINVAL;acc|=(uint64_t)*in++<<nb;nb+=8;}
++  uint64_t d=acc&dm;acc>>=b;nb-=b;
++  if(d>mx-lo)return -EINVAL;
++  storew(q+i*w,lo+d,w);
++ }
++ if(in!=end||acc)return -EINVAL;
++ return 0;
++}
++/* A cheap sampled prefix-count gate, shared dictionary is per page.
++ * Full-word variety guard avoids recompressing obvious constant patterns. */
++static int sample_prefix(const u8*p,unsigned w,unsigned low){
++ uint64_t keys[8],prev=0;unsigned nk=0,changed=0,nonzero=0;
++ for(unsigned a=0;a<4;a++)for(unsigned j=0;j<4;j++){
++  uint64_t v=loadw(p+a*1024+j*w,w);if(!v)continue;
++  nonzero++;changed+=v!=prev;prev=v;
++  uint64_t k=v>>low;unsigned i=0;for(;i<nk&&keys[i]!=k;i++);
++  if(i==nk){if(nk==8)return 0;keys[nk++]=k;}
++ }
++ return nonzero>=6&&changed>=5&&nk>1&&nk<=(w==8?6:4);
++}
++static unsigned word_encode(void *work,const u8*p,u8*q,unsigned w,unsigned low){
++ unsigned n=P/w,lb=low/8,kb=w-lb,nk=0,raw=0,zeros=0,payload=0;
++ u8 *tags = work;uint64_t keys[14];
++ /* Prefix dictionary direct mapped with bounded open addressing. */
++ u8 ht[32];memset(ht,255,32);u8*data=q+4096;
++ for(unsigned i=0;i<n;i++){
++  uint64_t v=loadw(p+i*w,w);if(!v){tags[i]=0;zeros++;continue;}
++  uint64_t k=v>>low;
++  unsigned h=(unsigned)((k^(k>>17)^(k>>37))*0x9e3779b9U)>>27;
++  unsigned id=255;
++  for(unsigned j=0;j<32;j++){
++   unsigned t=ht[h];
++   if(t==255){if(nk<14){id=nk;keys[nk++]=k;ht[h]=id;}break;}
++   if(keys[t]==k){id=t;break;}h=(h+1)&31;
++  }
++  if(id==255){tags[i]=15;storew(data+payload,v,w);payload+=w;raw++;}
++  else{tags[i]=id+1;storew(data+payload,v,lb);payload+=lb;}
++  if(payload>1433)return 0;
++ }
++ unsigned zz=!!zeros,rr=!!raw,symbols=nk+zz+rr;
++ unsigned tb=width(symbols-1),taglen=(n*tb+7)/8;
++ unsigned sz=4+nk*kb+taglen+payload;
++ if(sz>1433||!nk||tb>4)return 0;
++ q[0]=WHEAD;q[1]=(w==8)|((low==16)<<1)|(zz<<2)|(rr<<3);q[2]=nk;q[3]=tb;
++ u8*op=q+4;
++ for(unsigned j=0;j<nk;j++){storew(op,keys[j],kb);op+=kb;}
++ unsigned acc=0,b=0;
++ for(unsigned i=0;i<n;i++){
++  unsigned t=tags[i],v=t==15?nk+zz:t?t-1+zz:0;
++  acc|=v<<b;b+=tb;if(b>=8){*op++=acc;acc>>=8;b-=8;}
++ }
++ if(b)*op++=acc;
++ memcpy(op,data,payload);
++ return sz;
++}
++static int word_decode(const u8*p,unsigned len,u8*q){
++ if(len<4||p[1]>15)return -EINVAL;
++ unsigned w=p[1]&1?8:4,lb=p[1]&2?2:1,kb=w-lb,low=8*lb,n=P/w,nk=p[2],tb=p[3];
++ unsigned zz=(p[1]>>2)&1,rr=(p[1]>>3)&1,symbols=nk+zz+rr;
++ if(!nk||nk>14||tb>4||tb!=width(symbols-1)||len<4+nk*kb+(n*tb+7)/8)return -EINVAL;
++ const u8*ip=p+4,*tags=ip+nk*kb,*te=tags+(n*tb+7)/8,*data=te,*end=p+len;
++ uint64_t keys[14];for(unsigned i=0;i<nk;i++){keys[i]=loadw(ip,kb)<<low;ip+=kb;}
++ unsigned mask=(1U<<tb)-1,acc=0,b=0,raws=0,zeros=0;
++ for(unsigned i=0;i<n;i++){
++  if(b<tb){if(tags>=te)return -EINVAL;acc|=(unsigned)*tags++<<b;b+=8;}
++  unsigned id=acc&mask;acc>>=tb;b-=tb;uint64_t v=0;
++  if(id>=symbols)return -EINVAL;
++  if(zz&&id==0){zeros++;}
++  else if(rr&&id==nk+zz){if((unsigned)(end-data)<w)return -EINVAL;v=loadw(data,w);data+=w;raws++;}
++  else {if((unsigned)(end-data)<lb)return -EINVAL;v=keys[id-zz]|loadw(data,lb);data+=lb;}
++  storew(q+i*w,v,w);
++ }
++ return data==end&&tags==te&&!acc&&!!raws==rr&&!!zeros==zz?0:-EINVAL;
++}
++static inline unsigned plausible(const u8*p,unsigned w){
++ uint64_t a=loadw(p,w),b=loadw(p+w,w),c=loadw(p+2*w,w),d=loadw(p+3*w,w);
++ unsigned shift=w==8?32:16;
++ if(a==b&&b==c&&c==d)return 0;
++ /* Repeated high prefixes or nulls; reject fully random input early. */
++ if(!a||!b||!c||!d)return 1;
++ return ((a^b)>>shift)==0||((a^c)>>shift)==0||((a^d)>>shift)==0||
++        ((b^c)>>shift)==0||((b^d)>>shift)==0||((c^d)>>shift)==0;
++}
++unsigned int alice_nx63_wordpack_try(void *work,const u8*p,u8*q){
++ unsigned n=0;
++ if(!((read8_at(p)|read8_at(p+8)|read8_at(p+16)|read8_at(p+24))&0xf0f0f0f0f0f0f0f0ULL))return 0;
++ unsigned p8=plausible(p,8),p4=plausible(p,4);
++ if(p8&&sample_delta(p,8)&&(n=delta_encode(p,q,8)))return n;
++ if(p4&&sample_delta(p,4)&&(n=delta_encode(p,q,4)))return n;
++ if(p8&&sample_prefix(p,8,16)&&(n=word_encode(work,p,q,8,16)))return n;
++ if(p8&&sample_prefix(p,8,8)&&(n=word_encode(work,p,q,8,8)))return n;
++ if(p4&&sample_prefix(p,4,8)&&(n=word_encode(work,p,q,4,8)))return n;
++ return 0;
++}
++int alice_nx63_wordpack_decode(const u8*p,unsigned n,u8*q,unsigned*d){
++ if(*d<P)return -ENOSPC;
++ if(n<4||n>=P)return -EINVAL;
++ int rc=p[0]==DHEAD?delta_decode(p,n,q):p[0]==WHEAD?word_decode(p,n,q):-EINVAL;
++ if(!rc)*d=P;
++ return rc;
++}
+diff --git a/scripts/test_alice_lzokd_integration.py b/scripts/test_alice_lzokd_integration.py
+index 4771bf3..1378e26 100644
+--- a/scripts/test_alice_lzokd_integration.py
++++ b/scripts/test_alice_lzokd_integration.py
+@@ -16,4 +16,14 @@ assert 'EXPORT_SYMBOL' not in read('crypto/lzokd_rle_decode.c')
+ for path in ['crypto/lzokd_rle_encode.c','crypto/lzokd_rle_decode.c','crypto/lzokd_rle.c']:
+     for old in ['lz4kd_encode(', 'lz4kd_decode(', 'alice_lzorle_compress(', 'alice_lzorle_decompress(', 'lzo1x_1_compress(', 'lzo1x_decompress_safe(']:
+         assert old not in read(path), (path,old)
+-print('PASS: unified codec opt-in, LZ4KD fallback, no backend dispatch')
++for name in ['adaptive','compact','wordpack','nx63']:
++    assert 'lzokd_rle_'+name+'.o' in read('crypto/Makefile')
++    source=read('crypto/lzokd_rle_'+name+'.c')
++    for old in ['lz4kd_encode(', 'lz4kd_decode(', 'alice_lzorle_compress(', 'alice_lzorle_decompress(', 'lzo1x_1_compress(', 'lzo1x_decompress_safe(']:
++        assert old not in source, (name, old)
++assert 'ALICE_LZOKD_NX63_WORKSPACE 28672U' in read('crypto/lzokd_rle.h')
++assert 'alice_lzokd_decode(*work, src, slen, dst, dlen)' in read('crypto/lzokd_rle.c')
++assert 'u8 tmp[8192]' not in read('crypto/lzokd_rle_nx63.c')
++assert 'u8 literals[P]' not in read('crypto/lzokd_rle_compact.c')
++assert 'u8 tags[1024]' not in read('crypto/lzokd_rle_wordpack.c')
++print('PASS NX63 unified codec, preallocated scratch, no backend dispatch')
