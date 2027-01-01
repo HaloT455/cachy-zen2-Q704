@@ -1,0 +1,100 @@
+--- a/crypto/lzokd_rle_encode.c
++++ b/crypto/lzokd_rle_encode.c
+@@ -104,19 +104,19 @@
+ 	 * reductions only skip a group when every byte is equal. */
+ 	while ((size_t)(end - r) >= 32) {
+ 		uint64_t a = read8_at(q) ^ read8_at(r);
+-		uint64_t b, c, d;
++		uint64_t b = read8_at(q + 8) ^ read8_at(r + 8);
++		uint64_t c = read8_at(q + 16) ^ read8_at(r + 16);
++		uint64_t d = read8_at(q + 24) ^ read8_at(r + 24);
+ 
+-		if (a)
+-			return r + (__builtin_ctzll(a) >> 3);
+-		b = read8_at(q + 8) ^ read8_at(r + 8);
+-		if (b)
+-			return r + 8 + (__builtin_ctzll(b) >> 3);
+-		c = read8_at(q + 16) ^ read8_at(r + 16);
+-		if (c)
+-			return r + 16 + (__builtin_ctzll(c) >> 3);
+-		d = read8_at(q + 24) ^ read8_at(r + 24);
+-		if (d)
++		if (a | b | c | d) {
++			if (a)
++				return r + (__builtin_ctzll(a) >> 3);
++			if (b)
++				return r + 8 + (__builtin_ctzll(b) >> 3);
++			if (c)
++				return r + 16 + (__builtin_ctzll(c) >> 3);
+ 			return r + 24 + (__builtin_ctzll(d) >> 3);
++		}
+ 		q += 32;
+ 		r += 32;
+ 	}
+--- a/crypto/lzokd_rle_adaptive.c
++++ b/crypto/lzokd_rle_adaptive.c
+@@ -6,8 +6,10 @@
+ #include "../lib/lz4kd/lz4kd_private.h"
+ #ifdef __KERNEL__
+ #include <linux/errno.h>
++#include <linux/string.h>
+ #else
+ #include <errno.h>
++#include <string.h>
+ #endif
+ #define P 4096U
+ #define PACK_HDR 0xa3U
+@@ -221,11 +223,14 @@
+ 	u8 dif[128]={0},pos[128],mask[16]={0};
+ 	/* Accumulate exact byte differences from the first row, abort if no
+ 	 * stable lanes survive the sample. Bounds cover only full rows. */
+-	for(unsigned r=1;r<rows;r++){
+-		const u8 *q=in+r*s;unsigned j=0;
+-		for(;j+8<=s;j+=8){uint64_t v=read8_at(dif+j)|(read8_at(q+j)^read8_at(in+j));m_copy(dif+j,&v,8);}
+-		for(;j<s;j++)dif[j]|=q[j]^in[j];
+-		if(r==7){unsigned n=0;for(j=0;j<s;j++)n+=!!dif[j];if(n*8>limit*s)return 0;}
++	/* Exact periodic pages have no variable lanes. Check only full rows. */
++	if (memcmp(in,in+s,(rows-1)*s)) {
++		for(unsigned r=1;r<rows;r++){
++			const u8 *q=in+r*s;unsigned j=0;
++			for(;j+8<=s;j+=8){uint64_t v=read8_at(dif+j)|(read8_at(q+j)^read8_at(in+j));m_copy(dif+j,&v,8);}
++			for(;j<s;j++)dif[j]|=q[j]^in[j];
++			if(r==7){unsigned n=0;for(j=0;j<s;j++)n+=!!dif[j];if(n*8>limit*s)return 0;}
++		}
+ 	}
+ 	unsigned fixed_zero=1;
+ 	for(unsigned j=0;j<s;j++){
+@@ -268,13 +273,13 @@
+ 	for(unsigned j=0;j<5;j++){
+ 		unsigned s=common[j];uint64_t x=(a^read8_at(in+24+s))|(b^read8_at(in+160+s));
+ 		unsigned n=nzbyte_count(x);
+-		if(n<=3&&n<bestn){best=s;bestn=n;}
++		if(n<=3&&n<bestn){best=s;bestn=n;if(!n)break;}
+ 	}
+ 	if(bestn>1){
+ 		for(unsigned s=2;s<=32;s++){
+ 			uint64_t x=(a^read8_at(in+24+s))|(b^read8_at(in+160+s));
+ 			unsigned n=nzbyte_count(x);
+-			if(n<bestn&&n<=2){best=s;bestn=n;}
++			if(n<bestn&&n<=2){best=s;bestn=n;if(!n)break;}
+ 		}
+ 	}
+ 	if(best){
+@@ -312,7 +317,16 @@
+ 	unsigned fixed=zero?0:s-nvar;
+ 	if(nvar*8>(s==128?7:4)*s||len!=3+mb+fixed+rows*nvar+tail)return -EINVAL;
+ 	if(!zero)for(unsigned j=0;j<s;j++)if(!(mask[j/8]&(1U<<(j%8))))templ[j]=*ip++;
+-	if(zero && nvar && pos[nvar-1]==pos[0]+nvar-1 && nvar>4){
++	if(!nvar){
++		/* Copy a whole template, then double disjoint produced ranges.
++		 * The tail is restored from the original literal bytes below. */
++		unsigned done=s, full=rows*s;
++		m_copy(out,templ,s);
++		while(done<full){
++			unsigned n=full-done<done?full-done:done;
++			m_copy(out+done,out,n);done+=n;
++		}
++	}else if(zero && nvar && pos[nvar-1]==pos[0]+nvar-1 && nvar>4){
+ 		m_set(out,0,P);
+ 		for(unsigned r=0;r<rows;r++){m_copy(out+r*s+pos[0],ip,nvar);ip+=nvar;}
+ 	}else if(s==8){

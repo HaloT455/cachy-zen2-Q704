@@ -1,4 +1,4 @@
-name: ALICE X270 NX64 native ZRAM (experimental)
+name: ALICE X270 NX64 R2 native ZRAM (experimental)
 on:
   push:
     branches: [alice-x270-nx64]
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Reconstruct NX64 codec and run x86-64 ASAN UBSAN regressions
+      - name: Reconstruct NX64 R2 and run paired scalar benchmark and ASAN UBSAN regressions
         run: bash x270-nx64/prepare-codec.sh "$RUNNER_TEMP/nx64-codec"
       - name: Verify original ThinkPad config
         run: |
@@ -50,7 +50,7 @@ jobs:
       - name: Configure and check
         working-directory: kernel
         run: |
-          scripts/config --set-str LOCALVERSION '-alice-x270-nx64-eevdf'
+          scripts/config --set-str LOCALVERSION '-alice-x270-nx64-r2-eevdf'
           scripts/config --disable LOCALVERSION_AUTO
           scripts/config --enable ZRAM_BACKEND_LZ4KD
           scripts/config --enable ZRAM_BACKEND_ALICE_NX64
@@ -102,6 +102,7 @@ jobs:
           path: |
             alice-zram-test.log
             nx64-x86-test.log
+            nx64-r2-perf.log
           if-no-files-found: ignore
       - name: Upload experimental packages and source changes
         uses: actions/upload-artifact@v4
@@ -120,6 +121,7 @@ jobs:
             kernel/drivers/block/zram/Makefile
             kernel/drivers/block/zram/zcomp.c
             nx64-x86-test.log
+            nx64-r2-perf.log
             alice-zram-test.log
             kernel/drivers/block/zram/backend_lz4kd.c
             kernel/drivers/block/zram/lz4kd_*.c
@@ -131,14 +133,15 @@ jobs:
         if: success()
         working-directory: kernel
         run: |
+          git add -N drivers/block/zram include/linux
           git diff --binary > ../alice-x270-nx64-source.patch
           test -s ../alice-x270-nx64-source.patch
       - name: Publish GitHub Release
         if: success()
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v7.2.8-alice-x270-nx64-${{ github.sha }}
-          name: ALICE X270 NX64 Experimental - ${{ github.sha }}
+          tag_name: v7.2.8-alice-x270-nx64-r2-${{ github.sha }}
+          name: ALICE X270 NX64 R2 Experimental - ${{ github.sha }}
           draft: false
           prerelease: true
           generate_release_notes: true
@@ -148,9 +151,11 @@ jobs:
             - Kernel base: CachyOS Linux 7.2.8
             - Architecture: x86-64
             - ZRAM default codec: ALICE NX64 (lzokd-rle)
-            - Validation: CI build and QEMU ZRAM integrity gate passed.
+            - Validation: paired scalar byte-identical stream checks, ASAN/UBSAN, CI build and QEMU ZRAM integrity gate passed.
+            - Performance log: shared-runner measurements only; no physical X270 speed-ranking claim.
             - Hardware validation on a physical ThinkPad X270 is still required.
           files: |
             *.deb
             config-diff.txt
             alice-x270-nx64-source.patch
+            nx64-r2-perf.log

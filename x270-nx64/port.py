@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native x86-64 ZRAM adapter for exact NX64 (NX63 memory codec)."""
+"""Native x86-64 ZRAM adapter for NX64 R2 (bitstream-preserving fast paths)."""
 import pathlib
 import sys
 root = pathlib.Path(sys.argv[1]).resolve()
@@ -18,7 +18,7 @@ def create(path, data):
     path.write_text(data)
 
 # Only the include path changes; the six algorithm translation units retain
-# the exact tested NX64 logic. R1's LZ4KD remains independent.
+# the tested NX64 R2 logic. R1's LZ4KD remains independent.
 for suffix in ('encode.c', 'decode.c', 'adaptive.c', 'compact.c', 'wordpack.c', 'nx63.c'):
     name = 'lzokd_rle_' + suffix
     data = (codec / 'crypto' / name).read_text()

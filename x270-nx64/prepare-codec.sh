@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reconstruct the exact NX64 codec (NX63 memory delta) and run its existing x86 tests.
+# Reconstruct pinned NX64, apply bitstream-preserving R2 fast paths, and test both.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(realpath -m "$1")"
@@ -20,6 +20,25 @@ flags=(-std=gnu99 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
 cc "${flags[@]}" -Dalice_lzokd_encode=nx59enc -Dalice_lzokd_workspace=nx59workspace -c crypto/lzokd_rle_encode.c -o nx59-enc.o
 cc "${flags[@]}" -Dalice_lzokd_decode=nx59dec -c crypto/lzokd_rle_decode.c -o nx59-dec.o
 git apply --include='crypto/lzokd_rle_*.c' --include='crypto/lzokd_rle.h' "$repo/ci/nx63-wordpack.patch"
+# Build a scalar baseline before R2, with all public and internal names
+# renamed so the paired test compares both variants in the same process.
+symbols=()
+while read -r name; do
+  symbols+=("-D$name=baseline_$name")
+done < <(grep -oE 'alice_[a-z0-9_]+\(' crypto/lzokd_rle.h | tr -d '(' | sort -u)
+scalar=(-std=gnu99 -O2 -mno-sse -mno-sse2 -mno-avx)
+for c in crypto/lzokd_rle_*.c; do
+  cc "${scalar[@]}" "${symbols[@]}" -c "$c" -o "baseline-$(basename "$c" .c).o"
+done
+printf '%s  %s\n' 'd88f3624eff128f2d7ca82f1a66793e62bd390531c31cc3956f5964c5881a45f' "$repo/ci/nx64-r2-fastpaths.patch" | sha256sum -c -
+git apply --check "$repo/ci/nx64-r2-fastpaths.patch"
+git apply "$repo/ci/nx64-r2-fastpaths.patch"
+for c in crypto/lzokd_rle_*.c; do
+  cc "${scalar[@]}" -c "$c" -o "candidate-$(basename "$c" .c).o"
+done
+cc -O2 -iquote crypto "$repo/ci/test-nx64-r2.c" baseline-*.o candidate-*.o -o nx64-r2-test
+./nx64-r2-test | tee "$repo/nx64-r2-perf.log"
+grep -Fq 'PASS NX64-R2 32768 distinct pages' "$repo/nx64-r2-perf.log"
 for c in adaptive compact wordpack nx63; do
   cc -std=gnu99 -O2 -Wall -Wextra -Werror -Werror=frame-larger-than=1024 -c "crypto/lzokd_rle_${c}.c" -o "nx63-${c}.o"
 done
