@@ -4,7 +4,7 @@ on:
     branches: [alice-x270-nx64]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -126,3 +126,31 @@ jobs:
             kernel/drivers/block/zram/lz4kd_*.h
             kernel/include/linux/lz4kd.h
           include-hidden-files: true
+
+      - name: Prepare release source patch
+        if: success()
+        working-directory: kernel
+        run: |
+          git diff --binary > ../alice-x270-nx64-source.patch
+          test -s ../alice-x270-nx64-source.patch
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v7.2.8-alice-x270-nx64-${{ github.sha }}
+          name: ALICE X270 NX64 Experimental - ${{ github.sha }}
+          draft: false
+          prerelease: true
+          generate_release_notes: true
+          body: |
+            Experimental ThinkPad X270 kernel build.
+
+            - Kernel base: CachyOS Linux 7.2.8
+            - Architecture: x86-64
+            - ZRAM default codec: ALICE NX64 (lzokd-rle)
+            - Validation: CI build and QEMU ZRAM integrity gate passed.
+            - Hardware validation on a physical ThinkPad X270 is still required.
+          files: |
+            *.deb
+            config-diff.txt
+            alice-x270-nx64-source.patch
