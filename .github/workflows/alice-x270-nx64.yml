@@ -36,7 +36,7 @@ jobs:
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/llvm/lib" >> "$GITHUB_ENV"
       - name: Original Rust toolchain
         run: |
-          rustup toolchain install 1.98.1 --profile minimal --component rust-src
+          rustup toolchain install 1.98.1 --profile minimal --component rust-src --component rustfmt
           rustup default 1.98.1
           cargo install --locked --version 0.73.2 bindgen-cli
       - name: Fetch and port kernel

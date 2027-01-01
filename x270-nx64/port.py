@@ -121,5 +121,5 @@ replace_once(z/'Kconfig', '\tdefault "lz4hc" if',
 with (z/'Makefile').open('a') as f:
     f.write('\nzram-$(CONFIG_ZRAM_BACKEND_ALICE_NX64) += backend_alice_nx64.o lzokd_rle_encode.o lzokd_rle_decode.o lzokd_rle_adaptive.o lzokd_rle_compact.o lzokd_rle_wordpack.o lzokd_rle_nx63.o\n')
     for name in ('adaptive', 'compact', 'wordpack', 'nx63'):
-        f.write(f'CFLAGS_lzokd_rle_{name}.o += -Wno-declaration-after-statement -Werror=frame-larger-than=1024\n')
+        f.write(f'CFLAGS_lzokd_rle_{name}.o += -Wno-declaration-after-statement -Wframe-larger-than=1024 -Werror=frame-larger-than\n')
 print('ALICE NX64 native zcomp backend wired; build and guest test required.')
